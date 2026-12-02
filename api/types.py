@@ -307,6 +307,12 @@ class LoginResponse:
 
 
 @strawberry.type
+class SessionTokens:
+    access_token: str
+    refresh_token: str
+
+
+@strawberry.type
 class ResendOTPResponse:
     success: bool
     message: Optional[str]
@@ -356,6 +362,7 @@ class RegisterInput:
     # Business fields
     business_name: Optional[str] = None
     business_address: Optional[str] = None
+    business_unit: Optional[str] = None
     business_city: Optional[str] = None
     business_province: Optional[str] = None
     business_postal_code: Optional[str] = None

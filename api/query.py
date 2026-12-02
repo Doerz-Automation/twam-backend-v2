@@ -999,11 +999,9 @@ class Query:
         """
         Returns advertisements owned by the current business user that are
         eligible to be reused:
-          1. advertisement_status is NOT 'active'  (Status Lock)
-          2. Have never been used as a source (reused_to count == 0)  (One-Time Limit)
+          advertisement_status is NOT 'active'  (Status Lock). An ad can be
+          reused any number of times.
         """
-        from django.db.models import Count
-
         user = info.context["request"].user
         if user.role != "business":
             raise GraphQLError("Only business users can view reusable advertisements.")
@@ -1012,8 +1010,6 @@ class Query:
             Advertisement.objects
             .filter(user=user)
             .exclude(advertisement_status="active")
-            .annotate(reuse_count=Count("reused_to"))
-            .filter(reuse_count=0)
             .prefetch_related("channel_assignments__advertisement_channel", "flags")
             .select_related("user__business_profile")
             .order_by("-created_at")

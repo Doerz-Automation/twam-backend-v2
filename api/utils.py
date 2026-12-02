@@ -193,6 +193,14 @@ class SESEmailSender:
             return False
 
 
+# How long a signed-in session can sit unused before the person has to sign in
+# again. Consumer app users stay signed in until they sign out: every renewal
+# (see renewSession) starts a fresh window. Business and admin accounts use
+# the web portal and keep the short lifetime.
+SESSION_DAYS_BY_ROLE = {"user": 180}
+DEFAULT_SESSION_DAYS = 7
+
+
 def generate_jwt_token(user):
     """Generate JWT access and refresh tokens for the user."""
     refresh = RefreshToken.for_user(user)
@@ -200,8 +208,8 @@ def generate_jwt_token(user):
     refresh["id"] = str(user.id)  # User ID as string
     refresh["email"] = user.email
     refresh["role"] = user.role
-    refresh["exp"] = datetime.now(
-        timezone.utc) + timedelta(days=7)  # Token expiry in 7 days
+    session_days = SESSION_DAYS_BY_ROLE.get(user.role, DEFAULT_SESSION_DAYS)
+    refresh["exp"] = datetime.now(timezone.utc) + timedelta(days=session_days)
     refresh["iat"] = datetime.now(timezone.utc)  # Issued at time
 
     return {
@@ -223,6 +231,20 @@ def validate_api_secret(info) -> None:
 
 
 MOBILE_CLIENT_HEADER = "X-Client-App"
+
+
+def check_new_password(password, user=None) -> None:
+    """Apply the password rules from settings.AUTH_PASSWORD_VALIDATORS (at
+    least 8 characters, not a common password, not only digits). Raises one GraphQLError listing
+    every rule that failed. Call it wherever a password is set."""
+    from django.contrib.auth.password_validation import validate_password
+    from django.core.exceptions import ValidationError
+    from graphql import GraphQLError
+
+    try:
+        validate_password(password or "", user)
+    except ValidationError as e:
+        raise GraphQLError(" ".join(e.messages))
 
 
 def assert_account_allowed_in_app(info, user) -> None:
