@@ -6,6 +6,7 @@ import boto3
 import uuid
 from strawberry.types import Info
 from api.types import (
+    SessionTokens,
     AdvertisementChannelType, AdvertisementInput, AdvertisementSuccessType, AdvertisementType, ApproveUserInput, BusinessHoursReturnType, BusinessHoursUpdateInput, BusinessSubCategoryType, ChangeAdvertisementStatusInput,
     ChangePasswordInput, ChannelType, ClientProfileType, CreateAdvertisementInput, CreateCategoryAndSubCategorySuccessType, CreateListingInput, LikedRespone, ListingSuccessType, LocationSaveRespone, RegisterClientInput, ReportListingInput, ReportListingResponse, ResolveListingInput, ResolveListingResponse, RevertSuspendedBusinessReturnType, SuccessAdvertisementCreatedType, SuccessEndListingType, SuccessUserApprovalType, SupportEmailInput, SupportEmailResponse, UnsaveAllBusinessProfilesResponse, UpdateAdvertisementChannelInput, UpdateAdvertisementInput, UpdateCategoryAndSubCategorySuccessType, UpdateClientProfileInput, UpdateListingInput,
     UserType, LoginResponse, ResendOTPResponse, ForgotPasswordResponse, ResetPasswordResponse, RegisterInput, LoginInput,
@@ -33,7 +34,7 @@ from django.utils.timezone import now
 from django.core.mail import send_mail
 from django.contrib.auth import authenticate
 from datetime import date, datetime, time, timedelta, timezone as dt_timezone
-from api.utils import OtpThrottled, OtpVerificationRequired, SESEmailSender, find_otp, generate_jwt_token, generate_and_send_otp, generate_report_id, normalize_na_phone, assert_account_allowed_in_app
+from api.utils import OtpThrottled, OtpVerificationRequired, SESEmailSender, find_otp, generate_jwt_token, generate_and_send_otp, generate_report_id, normalize_na_phone, assert_account_allowed_in_app, check_new_password
 from api.stripe_services import create_stripe_customer, cancel_subscription, create_setup_intent, set_customer_default_payment_method
 from api.email_utils import normalize_email
 from api.rate_limit import HOUR, MINUTE, by_email, by_ip, by_user, rate_limit
@@ -136,6 +137,10 @@ class Mutation:
         if User.objects.email_exists(input.email):
             raise GraphQLError("Email already exists. Please use a different email.")
 
+        # unsaved user: lets the similarity rule compare against name and email
+        check_new_password(input.password, User(
+            email=input.email, first_name=first_name, last_name=last_name))
+
         user = User.objects.create_user(
             email=input.email,  # normalized by create_user / User.save
             password=input.password,
@@ -161,6 +166,8 @@ class Mutation:
                 user=user,
                 business_name=input.business_name or "",
                 address=input.business_address or "",
+                # Unit / suite number: businesses can share a street address
+                address2=(input.business_unit or "").strip()[:50],
                 city=input.business_city or "",
                 state=input.business_province or "",
                 zip_code=input.business_postal_code or "",
@@ -263,6 +270,8 @@ class Mutation:
             # Verify that the logged-in user matches the user_id
             if user.id != int(user_id):
                  raise GraphQLError("You are not authorized to reset this password.")
+
+            check_new_password(new_password, user)
 
             # Set the new password
             user.set_password(new_password)
@@ -477,6 +486,37 @@ class Mutation:
             )
         except User.DoesNotExist:
             raise Exception("User with this email does not exist")
+
+    @strawberry.mutation
+    @require_api_secret
+    @rate_limit("renew-session-ip", key=by_ip, limit=120, window=HOUR)
+    def renew_session(self, info: Info, refresh_token: str) -> SessionTokens:
+        """Swap a refresh token for a new access + refresh token pair, so the
+        app can keep a person signed in without asking for the password.
+
+        The refresh token is single use (the old one is blacklisted), and the
+        account is checked again, so a deactivated account or a password
+        change (which blacklists every refresh token) still ends the session.
+        """
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        invalid = GraphQLError("Invalid refresh token")
+        try:
+            old = RefreshToken(refresh_token)  # signature, expiry, blacklist
+            user = User.objects.get(id=int(old["id"]))
+        except Exception:
+            raise invalid
+
+        if not user.is_active or not user.is_verified:
+            raise invalid
+        assert_account_allowed_in_app(info, user)
+
+        try:
+            old.blacklist()
+        except Exception:
+            pass
+        tokens = generate_jwt_token(user)
+        return SessionTokens(access_token=tokens["access"], refresh_token=tokens["refresh"])
 
     @strawberry.mutation
     @require_api_secret
@@ -1432,6 +1472,7 @@ class Mutation:
         if not user.check_password(input.current_password):
             raise Exception("Current password is incorrect")
 
+        check_new_password(input.new_password, user)
         user.set_password(input.new_password)
         user.save()
 
@@ -1530,12 +1571,7 @@ class Mutation:
                         "The original ad must be inactive (e.g. cancelled or expired) before it can be reused."
                     )
 
-                # One-Time Limit: each ad can only be the source for one new ad
-                if source_ad.reused_to.exists():
-                    raise GraphQLError(
-                        "This advertisement has already been reused. "
-                        "An advertisement can only be used as a source once."
-                    )
+                # An ad can be reused any number of times, as long as it is not active
 
             # --- Image Validation ---
             if not input.advertisement_image or len(input.advertisement_image) == 0:
@@ -1674,10 +1710,6 @@ class Mutation:
                     raise GraphQLError(
                         "Cannot reuse an active free daily ad. "
                         "The original must be phased out before it can be reused.")
-                if source.reused_to.exists():
-                    raise GraphQLError(
-                        "This free daily ad has already been reused. "
-                        "A free daily ad can only be used as a source once.")
                 if Listings.objects.filter(user=user, listing_status="active").exists():
                     raise GraphQLError(
                         "You already have an active free daily ad. "
@@ -3082,6 +3114,8 @@ class Mutation:
         try:
             user = info.context.request.user
             generate_and_send_otp(user, purpose="Payment Method Update")
+            # a new verification starts with fresh attempts (resend does not reset them)
+            PaymentOtpAttempt.objects.filter(user=user).update(attempt_count=0, locked_at=None)
             return RequestPaymentOtpResponse(success=True, message="OTP sent to your registered email.")
         except Exception as e:
             raise GraphQLError(str(e))
@@ -3227,6 +3261,8 @@ class Mutation:
         try:
             user = info.context.request.user
             generate_and_send_otp(user, purpose="Password Update")
+            # a new verification starts with fresh attempts (resend does not reset them)
+            PasswordOtpAttempt.objects.filter(user=user).update(attempt_count=0, locked_at=None)
             return RequestPasswordOtpResponse(success=True, message="OTP sent to your registered email.")
         except Exception as e:
             raise GraphQLError(str(e))
@@ -3406,6 +3442,11 @@ class Mutation:
         try:
             user = info.context.request.user
             generate_and_send_otp(user, purpose="Settings Access")
+            # Opening the gate starts a new verification: mistakes from an
+            # earlier visit do not count against it. Resend does not reset the
+            # counter, and sending is rate limited (30s apart, 3 per 30 min),
+            # so this cannot be used to guess codes without limit.
+            SettingsAccess.objects.filter(user=user).update(attempt_count=0, locked_at=None)
             return RequestPaymentOtpResponse(success=True, message="OTP sent to your registered email.")
         except Exception as e:
             raise GraphQLError(str(e))
