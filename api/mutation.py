@@ -2,6 +2,7 @@ from decimal import Decimal
 from .models import BusinessSubCategory, ListingFlag, Listings, SupportTicket
 import strawberry
 import logging
+import zoneinfo
 import boto3
 import uuid
 from strawberry.types import Info
@@ -34,6 +35,11 @@ from django.utils.timezone import now
 from django.core.mail import send_mail
 from django.contrib.auth import authenticate
 from datetime import date, datetime, time, timedelta, timezone as dt_timezone
+from api.business_profile_rules import is_profile_complete, missing_profile_fields
+from api.channel_access import assert_channels_open_to_business
+from api.channel_end import (end_channel_now, notify_businesses_of_channel_end,
+                             shorten_ads_for_channel_end, LIVE_AD_STATUSES)
+from api.master_clock import compute_master_clock_expiry
 from api.utils import OtpThrottled, OtpVerificationRequired, SESEmailSender, find_otp, generate_jwt_token, generate_and_send_otp, generate_report_id, normalize_na_phone, assert_account_allowed_in_app, check_new_password
 from api.stripe_services import create_stripe_customer, cancel_subscription, create_setup_intent, set_customer_default_payment_method
 from api.email_utils import normalize_email
@@ -51,45 +57,15 @@ logger = logging.getLogger(__name__)
 User = get_user_model()
 
 
-def compute_master_clock_expiry(end_date):
-    """Master Clock: compute expiry_at as 3:00 AM Toronto on the day after end_date.
-
-    3 AM Toronto == midnight Vancouver, ensuring all Canadian timezones
-    have crossed midnight before phase-out. Handles EDT/EST automatically.
-    Returns a UTC datetime, or None if end_date is None.
-    """
-    if end_date is None:
-        return None
-    from zoneinfo import ZoneInfo
-    from datetime import datetime, time, timezone as _utc, timedelta
-    phase_out_date = end_date + timedelta(days=1)
-    toronto_3am = datetime.combine(phase_out_date, time(3, 0, 0), tzinfo=ZoneInfo("America/Toronto"))
-    return toronto_3am.astimezone(_utc.utc)
-
-
 MAX_LISTING_IMAGES = 2
 MAX_AD_IMAGES = 3
+MAX_EXTRA_COVER_IMAGES = 4  # Main Photo + 4 more = 5 cover photos
 
 
 def _business_profile_is_complete(profile) -> bool:
     """Same fields the portal requires before a business can operate (mirrors the
     frontend's isBusinessProfileComplete)."""
-    return bool(
-        profile.category_id
-        and profile.address
-        and profile.business_name
-        and profile.city
-        and profile.description
-        and profile.longitude
-        and profile.logo_url
-        and profile.latitude
-        and profile.payment_methods
-        and profile.phone
-        and profile.state
-        and profile.subcategories
-        and profile.zip_code
-        and profile.business_hours.exists()
-    )
+    return is_profile_complete(profile)
 
 
 def _business_is_past_setup(user) -> bool:
@@ -565,6 +541,16 @@ class Mutation:
 
         if input.cover_image is not None:
             business_profile.cover_image = None if input.cover_image == "" else input.cover_image
+
+        # Photos 2-5 (the Main Photo is cover_image): at most 4 more
+        if input.extra_cover_images is not None:
+            extras = [u.strip() for u in input.extra_cover_images if u and u.strip()]
+            if len(extras) > MAX_EXTRA_COVER_IMAGES:
+                raise GraphQLError(
+                    "You can add up to 5 cover photos: a main photo and 4 more.")
+            if any(not u.lower().startswith("https://") for u in extras):
+                raise GraphQLError("Cover photos must be uploaded images.")
+            business_profile.extra_cover_images = extras
 
         # Update business hours
         if input.hours is not None:
@@ -1237,66 +1223,11 @@ class Mutation:
                 discount_msg = ""
 
             # --- Cascade shortened end_date to affected Ads ---
-            # If admin moved the end_date earlier, find all ads on this channel
-            # whose end_date is now beyond the new channel end_date and shorten
-            # them — BUT only down to the latest end_date of their OTHER linked
-            # channels. An ad linked to Channel 1 (now ending Mar 10) AND
-            # Channel 2 (ending Mar 26) should only be shortened to Mar 26,
-            # not Mar 10, because Channel 2 is still alive.
-            cascaded_ads = 0
-            new_end_date = getattr(input, "end_date", strawberry.UNSET)
-            if new_end_date is not None and new_end_date is not strawberry.UNSET and (original_end_date is None or new_end_date < original_end_date):
-                from api.models import AdvertisementChannelAssignment
-                from django.db.models import Max
-
-                affected_assignments = AdvertisementChannelAssignment.objects.filter(
-                    advertisement_channel=ad,
-                    advertisement__advertisement_status="active",
-                    advertisement__end_date__gt=new_end_date,
-                )
-                for assignment in affected_assignments:
-                    affected_ad = assignment.advertisement
-
-                    # Check if any OTHER linked channels are ongoing (no end_date)
-                    other_channels = affected_ad.channel_assignments.exclude(
-                        advertisement_channel=ad
-                    )
-                    has_ongoing_other = other_channels.filter(
-                        advertisement_channel__end_date__isnull=True,
-                        advertisement_channel__status="active",
-                    ).exists()
-
-                    if has_ongoing_other:
-                        # A sibling channel has no end_date — ad is not constrained.
-                        logger.info(
-                            f'Ad "{affected_ad.advertisment_name}" (ID: {affected_ad.id}) '
-                            f'skipped cascade — still linked to an ongoing channel.'
-                        )
-                        continue
-
-                    # Find the furthest end_date among other active sibling channels
-                    other_max_end = other_channels.filter(
-                        advertisement_channel__status="active",
-                    ).aggregate(
-                        max_end=Max("advertisement_channel__end_date")
-                    )["max_end"]
-
-                    # Only shorten to the later of: new channel end or sibling max end
-                    safe_end = (
-                        other_max_end
-                        if other_max_end is not None and other_max_end > new_end_date
-                        else new_end_date
-                    )
-
-                    if affected_ad.end_date > safe_end:
-                        affected_ad.end_date = safe_end
-                        affected_ad.save(update_fields=["end_date", "updated_at"])
-                        cascaded_ads += 1
-                        logger.info(
-                            f'Ad "{affected_ad.advertisment_name}" (ID: {affected_ad.id}) '
-                            f'end_date shortened to {safe_end} '
-                            f'(channel updated to {new_end_date}, sibling channels max end: {other_max_end}).'
-                        )
+            # (an ad linked to a channel that is still running is not cut short)
+            cascaded_ads = shorten_ads_for_channel_end(
+                ad, getattr(input, "end_date", strawberry.UNSET)
+                if getattr(input, "end_date", strawberry.UNSET) is not strawberry.UNSET else None,
+                original_end_date)
 
             # Handle price_per_day change: close current price history entry and open a new one
             new_price_per_day = getattr(input, 'price_per_day', None)
@@ -1347,6 +1278,55 @@ class Mutation:
     @require_api_secret
     @require_authentication
     @jwt_required
+    def end_advertisement_channel(
+        self, info: Info, channel_id: int, reason: Optional[str] = None
+    ) -> SuccessAdvertisementCreatedType:
+        """An admin ends a channel right now, whatever its end date says.
+
+        The channel stops immediately; ads that have no other running channel end
+        with it, ads that also run elsewhere are cut back to their other channels;
+        and every business that had an ad in it is notified.
+        """
+        user = info.context.request.user
+        if user.role != "admin":
+            raise GraphQLError("Only admins can end a channel.")
+
+        reason = (reason or "").strip()[:300] or None
+
+        with transaction.atomic():
+            channel = AdvertisementChannel.objects.select_for_update().filter(id=channel_id).first()
+            if not channel:
+                raise GraphQLError("Channel not found.")
+            if channel.status != "active":
+                raise GraphQLError("This channel has already ended.")
+
+            # who is affected: running or scheduled ads on this channel
+            ad_ids = list(Advertisement.objects.filter(
+                channel_assignments__advertisement_channel=channel,
+                advertisement_status__in=LIVE_AD_STATUSES,
+            ).values_list("id", flat=True).distinct())
+
+            original_end = channel.end_date
+            started = channel.start_date <= timezone.now().astimezone(
+                zoneinfo.ZoneInfo(channel.timezone or "America/Toronto")).date()
+            new_end = end_channel_now(channel)
+            if started:
+                shorten_ads_for_channel_end(channel, new_end, original_end)
+            # ads left with no running channel end now (their own end date stays)
+            from api.expiry import expire_due
+            expire_due()
+
+        notified = notify_businesses_of_channel_end(channel, ad_ids, reason)
+        logger.info(f"Admin {user.id} ended channel {channel.id}; {len(ad_ids)} ad(s), {notified} business(es) notified")
+        return SuccessAdvertisementCreatedType(
+            id=channel.id,
+            message=f'Channel "{channel.channel_name}" ended. {notified} business(es) notified.',
+        )
+
+    @strawberry.mutation
+    @require_api_secret
+    @require_authentication
+    @jwt_required
     def change_advertisement_channel_status(
         self, info: Info, input: ChangeAdvertisementStatusInput
     ) -> SuccessAdvertisementCreatedType:
@@ -1384,6 +1364,15 @@ class Mutation:
                 raise GraphQLError("Only admins can approve users.")
 
             user_to_approve = User.objects.get(id=input.user_id)
+
+            # A business is approved on the strength of its profile, so it cannot be
+            # approved before the profile is complete (whatever the screen allows).
+            if user_to_approve.role == "business":
+                missing = missing_profile_fields(getattr(user_to_approve, "business_profile", None))
+                if missing:
+                    raise GraphQLError(
+                        "This business has not finished its profile yet, so it cannot be "
+                        f"approved. Still missing: {', '.join(missing)}.")
 
             user_to_approve.is_admin_approved = True
             user_to_approve.is_active = True
@@ -1605,6 +1594,9 @@ class Mutation:
                 except AdvertisementChannel.DoesNotExist:
                     raise GraphQLError(f"Invalid channel ID: {channel_id}")
 
+            # A channel limited to a province is open only to businesses in it
+            assert_channels_open_to_business(channels, getattr(user, "business_profile", None))
+
             if resolved_expiry_at and max_channel_expiry:
                 if resolved_expiry_at > max_channel_expiry:
                     latest_channel = max(channels, key=lambda c: c.expiry_at if c.expiry_at else datetime.min.replace(tzinfo=dt_timezone.utc))
@@ -1790,6 +1782,19 @@ class Mutation:
 
         try:
             ad = Advertisement.objects.get(id=input.id, user=user)
+
+            # Province rule, before anything is saved: the channels the ad will be in
+            # (the new list if it is being changed, otherwise the ones it already has)
+            # must all be open to this business's province.
+            business_profile = getattr(user, "business_profile", None)
+            if input.channel_ids is not None:
+                assert_channels_open_to_business(
+                    AdvertisementChannel.objects.filter(id__in=input.channel_ids), business_profile)
+            else:
+                assert_channels_open_to_business(
+                    [a.advertisement_channel for a in
+                     ad.channel_assignments.select_related("advertisement_channel")],
+                    business_profile, existing=True)
 
             # Reject start_date changes if the ad has already started —
             # retroactively changing it would corrupt billing records.

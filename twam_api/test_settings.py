@@ -240,3 +240,6 @@ DATABASES = {
 
 PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
 EMAIL_BACKEND = 'django.core.mail.backends.dummy.EmailBackend'
+
+# The expiry catch-up on API requests is tested explicitly; keep it out of other tests
+EXPIRE_ON_REQUEST = False

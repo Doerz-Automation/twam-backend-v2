@@ -278,6 +278,8 @@ class BusinessProfile(models.Model):
     description = models.TextField(blank=True)
     logo_url = models.URLField(blank=True)
     cover_image = models.URLField(blank=True)
+    # Photos 2-5 (cover_image is the Main Photo), in display order
+    extra_cover_images = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     # either suspended by admin or not
     is_suspended = models.BooleanField(default=False)
@@ -414,6 +416,17 @@ class AdvertisementChannel(models.Model):
     class Meta:
         verbose_name = "Advertisement Channel"
         verbose_name_plural = "Advertisement Channels"
+
+    def save(self, *args, **kwargs):
+        # A row with an end date must have an expiry_at, or the scheduler never
+        # ends it. An explicit value is kept; only a missing one is filled in.
+        if self.end_date is not None and self.expiry_at is None:
+            from api.master_clock import compute_master_clock_expiry
+            self.expiry_at = compute_master_clock_expiry(self.end_date)
+            update_fields = kwargs.get("update_fields")
+            if update_fields is not None and "expiry_at" not in update_fields:
+                kwargs["update_fields"] = [*update_fields, "expiry_at"]
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return self.channel_name
@@ -637,6 +650,17 @@ class Advertisement(models.Model):
     class Meta:
         verbose_name = "Advertisement"
         verbose_name_plural = "Advertisements"
+
+    def save(self, *args, **kwargs):
+        # A row with an end date must have an expiry_at, or the scheduler never
+        # ends it. An explicit value is kept; only a missing one is filled in.
+        if self.end_date is not None and self.expiry_at is None:
+            from api.master_clock import compute_master_clock_expiry
+            self.expiry_at = compute_master_clock_expiry(self.end_date)
+            update_fields = kwargs.get("update_fields")
+            if update_fields is not None and "expiry_at" not in update_fields:
+                kwargs["update_fields"] = [*update_fields, "expiry_at"]
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"Ad {self.id} - {self.user.email} - {self.advertisement_status}"
@@ -1286,6 +1310,7 @@ class Notification(models.Model):
         ("business_approved_billing_reminder", "Business Approved - Billing Reminder"),
         ("payment_setup_complete", "Payment Setup Complete"),
         ("ad_phased_out", "Advertisement Phased Out"),
+        ("channel_ended_by_admin", "Channel Ended by Admin"),
     ]
 
     RECIPIENT_ROLE_CHOICES = [

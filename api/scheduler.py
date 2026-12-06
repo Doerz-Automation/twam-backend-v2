@@ -1,5 +1,4 @@
 from apscheduler.schedulers.background import BackgroundScheduler
-from django.db import connection
 from django.utils import timezone
 import atexit
 import logging
@@ -7,127 +6,26 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def _expire_channels():
-    """
-    Single bulk SQL UPDATE — moves active channels to 'phaseout' when their
-    end_date has passed in their own IANA timezone.
-
-    Uses Postgres AT TIME ZONE per-row so no Python loop and no hardcoded
-    timezone list are needed. The partial index idx_channel_active_enddate
-    (end_date WHERE status='active') prevents a full table scan.
-    """
-    with connection.cursor() as cursor:
-        cursor.execute("""
-            UPDATE api_advertisementchannel
-            SET    status     = 'phaseout',
-                   updated_at = NOW()
-            WHERE  status     = 'active'
-              AND  expiry_at  IS NOT NULL
-              AND  expiry_at  <= NOW()
-        """)
-        count = cursor.rowcount
-    logger.info(f"_expire_channels: {count} channel(s) → 'phaseout'")
-    return count
-
-
-def _expire_ads():
-    """
-    Two bulk SQL UPDATEs — no Python loop.
-
-    Bulk #1 — Ad's own end_date has passed (UTC, aligns with billing cutoff).
-        Billing uses ad.end_date as a plain date; we keep this timezone-neutral
-        to avoid discrepancies between what billing charged and when the ad ran.
-
-    Bulk #2 — Ad has no remaining active channels.
-        Uses NOT EXISTS so the ad stays alive as long as even ONE channel is
-        still active. An ad linked to 3 channels where only 1 expires stays
-        active on the remaining 2 — matching the existing multi-channel behaviour.
-    """
-    with connection.cursor() as cursor:
-
-        # Bulk #1: end_date expiry (timezone-neutral — matches billing)
-        cursor.execute("""
-            UPDATE api_advertisement
-            SET    advertisement_status = 'phaseout',
-                   updated_at           = NOW()
-            WHERE  advertisement_status = 'active'
-              AND  expiry_at            IS NOT NULL
-              AND  expiry_at            <= NOW()
-        """)
-        end_date_count = cursor.rowcount
-        logger.info(f"_expire_ads (end_date): {end_date_count} ad(s) → 'phaseout'")
-
-        # Bulk #2: no active channels remaining
-        cursor.execute("""
-            UPDATE api_advertisement ad
-            SET    advertisement_status = 'phaseout',
-                   updated_at           = NOW()
-            WHERE  ad.advertisement_status = 'active'
-              AND  NOT EXISTS (
-                  SELECT 1
-                  FROM   api_advertisementchannelassignment aca
-                  JOIN   api_advertisementchannel ch
-                         ON ch.id = aca.advertisement_channel_id
-                  WHERE  aca.advertisement_id = ad.id
-                    AND  ch.status            = 'active'
-              )
-        """)
-        no_channel_count = cursor.rowcount
-        logger.info(f"_expire_ads (no active channel): {no_channel_count} ad(s) → 'phaseout'")
-
-    return end_date_count, no_channel_count
+# Expiry itself lives in api/expiry.py (database-independent and tested). The
+# scheduler runs it every 30 minutes; the API also runs it on the first request
+# after a quiet minute, so ended channels and ads never depend on this timer.
+from api.expiry import ensure_expiry_at, expire_due  # noqa: E402,F401
 
 
 def update_channel_status():
     """
-    Daily status update job.
-
-    Execution order matters:
-      1. Expire channels first (so their status is 'phaseout' before step 2)
-      2. Then identify ads that will be phased out (either by date or because 
-         they have no active channels remaining)
-      3. Perform bulk ad phaseout
-      4. Notify owners of phased-out ads
+    Status update job: ends every channel and ad that is past its end date
+    (channels first, so an ad whose last channel just ended is caught in the same
+    pass), then tells the owners of the ads that were ended.
     """
     try:
         from api.tasks import notify_phased_out_ads
-        
-        # 1. Expire channels first
-        ch_count = _expire_channels()
-        
-        # 2. Identify ads that are ACTIVE but will be phased out
-        # (Must be done before _expire_ads bulk UPDATE to catch the IDs)
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                SELECT id 
-                FROM   api_advertisement ad
-                WHERE  ad.advertisement_status = 'active'
-                  AND  (
-                      (expiry_at IS NOT NULL AND expiry_at <= NOW())
-                      OR
-                      NOT EXISTS (
-                          SELECT 1
-                          FROM   api_advertisementchannelassignment aca
-                          JOIN   api_advertisementchannel ch
-                                 ON ch.id = aca.advertisement_channel_id
-                          WHERE  aca.advertisement_id = ad.id
-                            AND  ch.status            = 'active'
-                      )
-                  )
-            """)
-            ad_ids = [row[0] for row in cursor.fetchall()]
 
-        # 3. Run bulk UPDATEs for ads
-        ad_end_count, ad_no_ch_count = _expire_ads()
-        
-        logger.info(
-            f"Status update complete → "
-            f"channels: {ch_count} | "
-            f"ads by end_date: {ad_end_count} | "
-            f"ads by no-channel: {ad_no_ch_count}"
-        )
-
-        # 4. Notify businesses
+        channel_ids, ad_ids = expire_due()
+        if channel_ids or ad_ids:
+            logger.info(
+                f"Status update complete → channels: {len(channel_ids)} | ads: {len(ad_ids)}"
+            )
         if ad_ids:
             notify_phased_out_ads(ad_ids)
 

@@ -59,7 +59,7 @@ class SignupOtpTests(TestCase):
         result = self.gql(RESEND_OTP, {"email": "ANN@example.com"})
         self.assertNotIn("User with this email does not exist", json.dumps(result), result)
 
-    def test_unverified_signup_is_not_an_approval_request(self):
+    def test_signup_is_not_an_approval_request_until_the_profile_is_complete(self):
         admin = User.objects.create_user(email="admin@example.com", password="pw")
         admin.role, admin.is_active, admin.is_verified = "admin", True, True
         admin.save()
@@ -69,9 +69,11 @@ class SignupOtpTests(TestCase):
         emails = [u["email"] for u in self.gql(REQUESTS, token=token)["data"]["getUsersList"]]
         self.assertNotIn("ann@example.com", emails)
 
+        # Verifying the email code is not enough: the admin has nothing to go on until
+        # the business has completed its profile (see tests_approval_after_profile)
         self.gql(VERIFY_OTP, {"email": "ann@example.com", "code": self.code_for("ann@example.com")})
         emails = [u["email"] for u in self.gql(REQUESTS, token=token)["data"]["getUsersList"]]
-        self.assertIn("ann@example.com", emails)
+        self.assertNotIn("ann@example.com", emails)
 
     def test_only_admins_can_list_users(self):
         biz = User.objects.create_user(email="biz@example.com", password="pw")

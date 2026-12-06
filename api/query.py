@@ -10,10 +10,13 @@ from api.stripe_services import get_user_payment_methods
 from api.decorators import get_access_token_jti
 from api.types import (ReportedItemsType, ReportedListingsType,
                        AdvertisementChannelReturnType, AdvertisementChannelType, AdvertisementReturnType, AdvertisementType, AdvertisementWithChannlesReturnType, BusinessHoursReturnType, BusinessHoursType, BusinessProfileDetailsType, BusinessProfileReturnType, BusinessProfileType, BusinessSubCategoryType, BusinessUserProfileType, ChannelAdvertisementReturnType, ChannelDetailsType, ChannelType, ChannelWithAdsType, ClientLocationType, ClientProfileType, ContactInfoType, ListingType, LocationType,
-                       ProfileType, ReportedAdsType, ReportsResponseType, SuspensionType, UserReportsType, UserType, BusinessCategoryType, AdvertisementFlagType, PaymentMethodType,
+                       ProfileType, ReportedAdsType, ReportsResponseType, SuspensionType, UserReportsType, UserReportDetailsType, UserReportItemType, UserType, BusinessCategoryType, AdvertisementFlagType, PaymentMethodType,
                        BillingSummaryType, MonthlyInvoiceType, NotificationType,
                        ChannelDailySpendType, DayBillingType, SettingsSessionStatusType, AdSpendMonthType, AdSpendItemType, AdSpendSegmentType
                        )
+from api.business_profile_rules import is_profile_complete
+from api.channel_access import (assert_business_may_browse_channels, channel_open_to_state,
+                               channels_visible_to_state_q)
 from api.models import (
     Advertisement, AdvertisementChannel, AdvertisementReports, BusinessProfile, ClientProfile, LikedAdvertisement, ListingReports, Suspension, LikedBusinessProfile, Listings, User, Profile, BusinessCategory, AdvertisementFlag, AdvertisementChannelAssignment, MonthlyInvoice
 )
@@ -35,6 +38,38 @@ from decimal import Decimal
 from api.tasks import calculate_flagged_days
 
 logger = logging.getLogger(__name__)
+
+
+def _active_listings_for(business):
+    """The business's active Free Daily Ads (listings), as API types."""
+    from api.types import ListingType as ListingReturnType
+    return [
+        ListingReturnType(
+            id=l.id,
+            listing_name=l.listing_name,
+            listing_description=l.listing_description,
+            listing_image=l.listing_image or [],
+            listing_status=l.listing_status,
+            is_ever_flagged=l.is_ever_flagged,
+            is_reported=l.is_reported,
+            created_at=l.created_at,
+            updated_at=l.updated_at,
+        )
+        for l in business.user.listings.all()
+        if l.listing_status == "active"
+    ]
+
+
+def _with_active_offer_count(businesses):
+    """Annotate businesses with `active_offer_count`: active offers (ads) that
+    have no unresolved flag. Shown on the business card."""
+    active_ad_q = (
+        Q(user__advertisements__advertisement_status="active")
+        & ~Q(user__advertisements__flags__resolved=False)
+    )
+    return businesses.annotate(
+        active_offer_count=Count("user__advertisements", filter=active_ad_q, distinct=True)
+    )
 
 
 @strawberry.type
@@ -610,6 +645,7 @@ class Query:
             description=business_profile.description,
             logo_url=business_profile.logo_url,
             cover_image=business_profile.cover_image,
+            extra_cover_images=list(business_profile.extra_cover_images or []),
             address=business_profile.address,
             address2=business_profile.address2,
             city=business_profile.city,
@@ -658,13 +694,14 @@ class Query:
             filters["status"] = status
 
         user = info.context["request"].user
+        assert_business_may_browse_channels(user)
         if user.role == "business":
             business_profile = user.business_profile
             # If the channel is restricted to a province, it must match the business's province
             # If the channel is restricted to a city, it must match the business's city
             # Global channels (province=None, city=None) are always visible
             ads = AdvertisementChannel.objects.filter(**filters).filter(
-                Q(province__isnull=True) | Q(province="") | Q(province__iexact=business_profile.state)
+                channels_visible_to_state_q(business_profile.state)
             ).order_by("-created_at")
         else:
             if city:
@@ -718,12 +755,13 @@ class Query:
     @require_api_secret
     def get_advertisement_channel(self, info: Info, id: int) -> AdvertisementType:
         user = info.context["request"].user
+        assert_business_may_browse_channels(user)
         ad = AdvertisementChannel.objects.get(id=id)
 
         if user.role == "business":
             business_profile = user.business_profile
             # Basic validation: If channel is restricted, business must be in that location
-            if ad.province and ad.province.lower() != business_profile.state.lower():
+            if not channel_open_to_state(ad, business_profile.state):
                 raise GraphQLError("You do not have permission to view this channel (Province mismatch)")
 
         from api.types import ChannelDiscountHistoryType
@@ -779,6 +817,7 @@ class Query:
     ) -> list[UserType]:
         try:
             users = User.objects.all()
+            approval_requests_only = False
             if is_admin_approved is True:
                 users = users.filter(is_admin_approved=True)
             elif is_admin_approved is False:
@@ -786,6 +825,7 @@ class Query:
                 # verifying their email. A business is saved before the OTP
                 # step, so an unfinished sign-up must not show up yet.
                 users = users.filter(is_admin_approved=False, is_verified=True)
+                approval_requests_only = True
             elif is_admin_approved is None:
                 users = users.filter(is_admin_approved__isnull=True)
 
@@ -793,6 +833,16 @@ class Query:
                 users = users.filter(is_active=True)
             if role != "all":
                 users = users.filter(role=role)
+
+            if approval_requests_only:
+                # ...and a business appears only once its profile is complete: until
+                # then the admin has nothing to base a decision on. It joins the list
+                # by itself the moment it finishes.
+                users = [
+                    u for u in users.select_related("business_profile")
+                    if u.role != "business"
+                    or is_profile_complete(getattr(u, "business_profile", None))
+                ]
 
             result = []
             for user in users:
@@ -1109,6 +1159,7 @@ class Query:
         info: Info,
         channel_id: int
     ) -> Optional[ChannelWithAdsType]:
+        assert_business_may_browse_channels(info.context.request.user)
         try:
             channel = AdvertisementChannel.objects.prefetch_related(
                 Prefetch(
@@ -1177,6 +1228,7 @@ class Query:
     ) -> Optional[ChannelWithAdsType]:
         request = info.context.request
         user = request.user
+        assert_business_may_browse_channels(user)
 
         try:
             # Prefetch and filter advertisements
@@ -1395,6 +1447,7 @@ class Query:
         # "newest", "alphabetical", or "ad_count"
         sort_by: Optional[str] = "newest",
     ) -> List[AdvertisementChannelReturnType]:
+        assert_business_may_browse_channels(info.context.request.user)
 
         # Channels have no fixed location (province-wide or country-wide only).
         # Visibility is determined by whether any business with an active ad in the
@@ -1469,17 +1522,15 @@ class Query:
         if category_ids:
             businesses = businesses.filter(category_id__in=category_ids)
 
+        # Number of active offers, shown on the business card and used by the
+        # "ad_count" sort. Offers with an unresolved flag are not counted.
+        businesses = _with_active_offer_count(businesses)
+
         # Step 3: Apply optional sorting
         if sort_by == "alphabetical":
             businesses = businesses.order_by("business_name")
         elif sort_by == "ad_count":
-            active_ad_q = (
-                Q(user__advertisements__advertisement_status="active")
-                & ~Q(user__advertisements__flags__resolved=False)
-            )
-            businesses = businesses.annotate(
-                ad_count=Count("user__advertisements", filter=active_ad_q)
-            ).order_by("-ad_count")
+            businesses = businesses.order_by("-active_offer_count")
         else:
             businesses = businesses.order_by("-created_at")  # Default = newest first
 
@@ -1490,23 +1541,8 @@ class Query:
                 distance = geodesic((latitude, longitude),
                                     (business.latitude, business.longitude)).km
                 if distance <= radius_in_km:
-                    from api.types import ListingType as ListingReturnType
-                    listings = [
-                        ListingReturnType(
-                            id=l.id,
-                            listing_name=l.listing_name,
-                            listing_description=l.listing_description,
-                            listing_image=l.listing_image or [],
-                            listing_status=l.listing_status,
-                            is_ever_flagged=l.is_ever_flagged,
-                            is_reported=l.is_reported,
-                            created_at=l.created_at,
-                            updated_at=l.updated_at,
-                        )
-                        for l in business.user.listings.all()
-                        if l.listing_status == "active"
-                    ]
-                    result.append(BusinessProfileType.from_instance(business, listings=listings))
+                    result.append(BusinessProfileType.from_instance(
+                        business, listings=_active_listings_for(business)))
 
         return result
 
@@ -1556,6 +1592,7 @@ class Query:
                 description=business.description,
                 logo_url=business.logo_url,
                 cover_image=business.cover_image,
+                extra_cover_images=list(business.extra_cover_images or []),
                 is_suspended=business.is_suspended,
                 hours=[
                     BusinessHoursType(
@@ -1642,6 +1679,7 @@ class Query:
         # "advertisement" or "business"
         view_by: Optional[str] = "advertisement"
     ) -> Optional[ChannelDetailsType]:
+        assert_business_may_browse_channels(info.context.request.user)
         try:
             channel = AdvertisementChannel.objects.get(id=channel_id)
             assignments = channel.advertisement_assignments.filter(
@@ -2052,18 +2090,22 @@ class Query:
 
             profile = user.client_profile
 
-            # Get liked business profiles
-            liked_qs = LikedBusinessProfile.objects.filter(
-                profile=profile,
-                business_profile__is_suspended=False,
-                business_profile__is_deactivated=False,
-                business_profile__user__is_active=True
+            # Get the saved businesses, with the same card details as Explore
+            # Businesses: hours, active offer count and Free Daily Ads
+            businesses = _with_active_offer_count(
+                BusinessProfile.objects.filter(
+                    likes__profile=profile,
+                    is_suspended=False,
+                    is_deactivated=False,
+                    user__is_active=True,
+                ).select_related("category", "user")
+                .prefetch_related("business_hours", "user__listings")
             )
 
-            # Map to BusinessProfileType
             result = [
-                BusinessProfileType.from_instance(liked.business_profile)
-                for liked in liked_qs
+                BusinessProfileType.from_instance(
+                    business, listings=_active_listings_for(business))
+                for business in businesses
             ]
 
             return result
@@ -2486,6 +2528,7 @@ class Query:
                 description=business.description,
                 logo_url=business.logo_url,
                 cover_image=business.cover_image,
+                extra_cover_images=list(business.extra_cover_images or []),
                 is_suspended=business.is_suspended,
                 hours=[
                     BusinessHoursType(
@@ -2909,6 +2952,59 @@ class Query:
             return results
         except Exception as e:
             raise GraphQLError(f"Error fetching user reports: {str(e)}")
+
+    @strawberry.field
+    @require_api_secret
+    @require_authentication
+    @jwt_required
+    def get_user_report_details(self, info, user_id: int) -> UserReportDetailsType:
+        """All the reports one user has submitted (ads and Free Daily Ads), for the
+        admin's User Review Summary. Admin only."""
+        current = info.context.request.user
+        if getattr(current, "role", None) != "admin":
+            raise GraphQLError("Only users with role 'admin' are authorized")
+
+        reporter = User.objects.filter(id=user_id).first()
+        if not reporter:
+            raise GraphQLError("User not found.")
+
+        last_week = timezone.now() - timedelta(days=7)
+
+        def business_name_of(owner):
+            profile = getattr(owner, "business_profile", None)
+            return profile.business_name if profile else None
+
+        items = []
+        for r in AdvertisementReports.objects.filter(user=reporter).select_related(
+                "advertisement__user__business_profile"):
+            items.append(UserReportItemType(
+                report_id=r.report_id, type="Advertisement", item_id=r.advertisement_id,
+                item_title=r.advertisement.advertisment_name,
+                business_name=business_name_of(r.advertisement.user),
+                reason=r.reason, status=r.status, date_created=r.created_at))
+        for r in ListingReports.objects.filter(user=reporter).select_related(
+                "listing__user__business_profile"):
+            items.append(UserReportItemType(
+                report_id=r.report_id, type="Listing", item_id=r.listing_id,
+                item_title=r.listing.listing_name,
+                business_name=business_name_of(r.listing.user),
+                reason=r.reason, status=r.status, date_created=r.created_at))
+        items.sort(key=lambda i: i.date_created, reverse=True)
+
+        def count(status):
+            return sum(1 for i in items if i.status == status)
+
+        return UserReportDetailsType(
+            user_id=reporter.id,
+            user_name=f"{reporter.first_name} {reporter.last_name}".strip() or reporter.email,
+            email=reporter.email,
+            total_reports=len(items),
+            reports_per_week=sum(1 for i in items if i.date_created >= last_week),
+            pending_count=count("pending"),
+            ignored_count=count("ignored"),
+            resolved_count=count("resolved"),
+            reports=items,
+        )
 
     @strawberry.field
     @require_api_secret
