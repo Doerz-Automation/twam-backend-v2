@@ -222,3 +222,7 @@ SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 # the Business Portal Settings OTP. Off by default, so the OTP is required
 # everywhere this variable is not set. Remove it again once testing is done.
 DISABLE_SETTINGS_OTP = env.bool('DISABLE_SETTINGS_OTP', default=False)
+
+# End channels/ads that are past their end date on the first API request after a
+# quiet minute, in addition to the scheduler. Turn off only to debug.
+EXPIRE_ON_REQUEST = env.bool('EXPIRE_ON_REQUEST', default=True)

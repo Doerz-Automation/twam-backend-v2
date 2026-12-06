@@ -98,6 +98,10 @@ class BusinessProfileType:
     category: Optional[str] = None  # Category name
     subcategories: List[str]
     listings: Optional[List["ListingType"]] = None
+    # Cover photos 2-5 (cover_image is the Main Photo)
+    extra_cover_images: Optional[List[str]] = None
+    # Active offers (ads) the business is running; set by queries that count them
+    offer_count: Optional[int] = None
 
     @classmethod
     def from_instance(cls, instance, listings=None):
@@ -145,6 +149,8 @@ class BusinessProfileType:
             category=instance.category.name if instance.category else None,
             subcategories=instance.subcategories or [],
             listings=listings,
+            extra_cover_images=list(getattr(instance, "extra_cover_images", None) or []),
+            offer_count=getattr(instance, "active_offer_count", None),
         )
 
 
@@ -226,6 +232,33 @@ class UserReportsType:
     reports_count: int
     reports_per_week: int
     user_id: int
+
+
+@strawberry.type
+class UserReportItemType:
+    """One report a user submitted, on an advertisement or a Free Daily Ad."""
+    report_id: Optional[str] = None
+    type: str  # "Advertisement" or "Listing"
+    item_id: int
+    item_title: str
+    business_name: Optional[str] = None
+    reason: str
+    status: str
+    date_created: datetime
+
+
+@strawberry.type
+class UserReportDetailsType:
+    """Everything an admin needs to review one reporting user."""
+    user_id: int
+    user_name: str
+    email: str
+    total_reports: int
+    reports_per_week: int
+    pending_count: int
+    ignored_count: int
+    resolved_count: int
+    reports: List[UserReportItemType]
 
 
 @strawberry.type
@@ -441,6 +474,8 @@ class BusinessProfileUpdateInput:
     subcategories: Optional[List[str]] = None  # New field
     logo: Optional[str] = None
     cover_image: Optional[str] = None
+    # Photos 2-5. Sent as the full list, so a removed photo is left out.
+    extra_cover_images: Optional[List[str]] = None
 
 
 @strawberry.input
@@ -494,6 +529,7 @@ class BusinessProfileReturnType:
     subcategories: Optional[List[str]] = None  # New field
     business_hours: Optional[List[BusinessHoursReturnType]] = None
     cover_image: Optional[str] = None
+    extra_cover_images: Optional[List[str]] = None
     created_at: Optional[datetime] = None
     is_suspended: Optional[bool] = None
 
@@ -1143,6 +1179,7 @@ class BusinessProfileDetailsType:
     advertisements: List[AdvertisementReturnType]
     listings: Optional[List[ListingType]] = None   # 👈 made optional
     cover_image: Optional[str] = None
+    extra_cover_images: Optional[List[str]] = None
     is_suspended: Optional[bool] = None
 
 
