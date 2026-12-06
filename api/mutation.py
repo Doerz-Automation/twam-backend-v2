@@ -35,6 +35,8 @@ from django.utils.timezone import now
 from django.core.mail import send_mail
 from django.contrib.auth import authenticate
 from datetime import date, datetime, time, timedelta, timezone as dt_timezone
+from api.business_profile_rules import is_profile_complete, missing_profile_fields
+from api.channel_access import assert_channels_open_to_business
 from api.channel_end import (end_channel_now, notify_businesses_of_channel_end,
                              shorten_ads_for_channel_end, LIVE_AD_STATUSES)
 from api.master_clock import compute_master_clock_expiry
@@ -63,22 +65,7 @@ MAX_EXTRA_COVER_IMAGES = 4  # Main Photo + 4 more = 5 cover photos
 def _business_profile_is_complete(profile) -> bool:
     """Same fields the portal requires before a business can operate (mirrors the
     frontend's isBusinessProfileComplete)."""
-    return bool(
-        profile.category_id
-        and profile.address
-        and profile.business_name
-        and profile.city
-        and profile.description
-        and profile.longitude
-        and profile.logo_url
-        and profile.latitude
-        and profile.payment_methods
-        and profile.phone
-        and profile.state
-        and profile.subcategories
-        and profile.zip_code
-        and profile.business_hours.exists()
-    )
+    return is_profile_complete(profile)
 
 
 def _business_is_past_setup(user) -> bool:
@@ -1378,6 +1365,15 @@ class Mutation:
 
             user_to_approve = User.objects.get(id=input.user_id)
 
+            # A business is approved on the strength of its profile, so it cannot be
+            # approved before the profile is complete (whatever the screen allows).
+            if user_to_approve.role == "business":
+                missing = missing_profile_fields(getattr(user_to_approve, "business_profile", None))
+                if missing:
+                    raise GraphQLError(
+                        "This business has not finished its profile yet, so it cannot be "
+                        f"approved. Still missing: {', '.join(missing)}.")
+
             user_to_approve.is_admin_approved = True
             user_to_approve.is_active = True
             user_to_approve.updated_at = now()
@@ -1598,6 +1594,9 @@ class Mutation:
                 except AdvertisementChannel.DoesNotExist:
                     raise GraphQLError(f"Invalid channel ID: {channel_id}")
 
+            # A channel limited to a province is open only to businesses in it
+            assert_channels_open_to_business(channels, getattr(user, "business_profile", None))
+
             if resolved_expiry_at and max_channel_expiry:
                 if resolved_expiry_at > max_channel_expiry:
                     latest_channel = max(channels, key=lambda c: c.expiry_at if c.expiry_at else datetime.min.replace(tzinfo=dt_timezone.utc))
@@ -1783,6 +1782,19 @@ class Mutation:
 
         try:
             ad = Advertisement.objects.get(id=input.id, user=user)
+
+            # Province rule, before anything is saved: the channels the ad will be in
+            # (the new list if it is being changed, otherwise the ones it already has)
+            # must all be open to this business's province.
+            business_profile = getattr(user, "business_profile", None)
+            if input.channel_ids is not None:
+                assert_channels_open_to_business(
+                    AdvertisementChannel.objects.filter(id__in=input.channel_ids), business_profile)
+            else:
+                assert_channels_open_to_business(
+                    [a.advertisement_channel for a in
+                     ad.channel_assignments.select_related("advertisement_channel")],
+                    business_profile, existing=True)
 
             # Reject start_date changes if the ad has already started —
             # retroactively changing it would corrupt billing records.

@@ -14,6 +14,9 @@ from api.types import (ReportedItemsType, ReportedListingsType,
                        BillingSummaryType, MonthlyInvoiceType, NotificationType,
                        ChannelDailySpendType, DayBillingType, SettingsSessionStatusType, AdSpendMonthType, AdSpendItemType, AdSpendSegmentType
                        )
+from api.business_profile_rules import is_profile_complete
+from api.channel_access import (assert_business_may_browse_channels, channel_open_to_state,
+                               channels_visible_to_state_q)
 from api.models import (
     Advertisement, AdvertisementChannel, AdvertisementReports, BusinessProfile, ClientProfile, LikedAdvertisement, ListingReports, Suspension, LikedBusinessProfile, Listings, User, Profile, BusinessCategory, AdvertisementFlag, AdvertisementChannelAssignment, MonthlyInvoice
 )
@@ -691,13 +694,14 @@ class Query:
             filters["status"] = status
 
         user = info.context["request"].user
+        assert_business_may_browse_channels(user)
         if user.role == "business":
             business_profile = user.business_profile
             # If the channel is restricted to a province, it must match the business's province
             # If the channel is restricted to a city, it must match the business's city
             # Global channels (province=None, city=None) are always visible
             ads = AdvertisementChannel.objects.filter(**filters).filter(
-                Q(province__isnull=True) | Q(province="") | Q(province__iexact=business_profile.state)
+                channels_visible_to_state_q(business_profile.state)
             ).order_by("-created_at")
         else:
             if city:
@@ -751,12 +755,13 @@ class Query:
     @require_api_secret
     def get_advertisement_channel(self, info: Info, id: int) -> AdvertisementType:
         user = info.context["request"].user
+        assert_business_may_browse_channels(user)
         ad = AdvertisementChannel.objects.get(id=id)
 
         if user.role == "business":
             business_profile = user.business_profile
             # Basic validation: If channel is restricted, business must be in that location
-            if ad.province and ad.province.lower() != business_profile.state.lower():
+            if not channel_open_to_state(ad, business_profile.state):
                 raise GraphQLError("You do not have permission to view this channel (Province mismatch)")
 
         from api.types import ChannelDiscountHistoryType
@@ -812,6 +817,7 @@ class Query:
     ) -> list[UserType]:
         try:
             users = User.objects.all()
+            approval_requests_only = False
             if is_admin_approved is True:
                 users = users.filter(is_admin_approved=True)
             elif is_admin_approved is False:
@@ -819,6 +825,7 @@ class Query:
                 # verifying their email. A business is saved before the OTP
                 # step, so an unfinished sign-up must not show up yet.
                 users = users.filter(is_admin_approved=False, is_verified=True)
+                approval_requests_only = True
             elif is_admin_approved is None:
                 users = users.filter(is_admin_approved__isnull=True)
 
@@ -826,6 +833,16 @@ class Query:
                 users = users.filter(is_active=True)
             if role != "all":
                 users = users.filter(role=role)
+
+            if approval_requests_only:
+                # ...and a business appears only once its profile is complete: until
+                # then the admin has nothing to base a decision on. It joins the list
+                # by itself the moment it finishes.
+                users = [
+                    u for u in users.select_related("business_profile")
+                    if u.role != "business"
+                    or is_profile_complete(getattr(u, "business_profile", None))
+                ]
 
             result = []
             for user in users:
@@ -1142,6 +1159,7 @@ class Query:
         info: Info,
         channel_id: int
     ) -> Optional[ChannelWithAdsType]:
+        assert_business_may_browse_channels(info.context.request.user)
         try:
             channel = AdvertisementChannel.objects.prefetch_related(
                 Prefetch(
@@ -1210,6 +1228,7 @@ class Query:
     ) -> Optional[ChannelWithAdsType]:
         request = info.context.request
         user = request.user
+        assert_business_may_browse_channels(user)
 
         try:
             # Prefetch and filter advertisements
@@ -1428,6 +1447,7 @@ class Query:
         # "newest", "alphabetical", or "ad_count"
         sort_by: Optional[str] = "newest",
     ) -> List[AdvertisementChannelReturnType]:
+        assert_business_may_browse_channels(info.context.request.user)
 
         # Channels have no fixed location (province-wide or country-wide only).
         # Visibility is determined by whether any business with an active ad in the
@@ -1659,6 +1679,7 @@ class Query:
         # "advertisement" or "business"
         view_by: Optional[str] = "advertisement"
     ) -> Optional[ChannelDetailsType]:
+        assert_business_may_browse_channels(info.context.request.user)
         try:
             channel = AdvertisementChannel.objects.get(id=channel_id)
             assignments = channel.advertisement_assignments.filter(
