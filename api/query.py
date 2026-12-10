@@ -15,6 +15,7 @@ from api.types import (ReportedItemsType, ReportedListingsType,
                        ChannelDailySpendType, DayBillingType, SettingsSessionStatusType, AdSpendMonthType, AdSpendItemType, AdSpendSegmentType
                        )
 from api.business_profile_rules import is_profile_complete
+from api.public_share import PublicShareQuery
 from api.channel_access import (assert_business_may_browse_channels, channel_open_to_state,
                                channels_visible_to_state_q)
 from api.models import (
@@ -73,7 +74,7 @@ def _with_active_offer_count(businesses):
 
 
 @strawberry.type
-class Query:
+class Query(PublicShareQuery):
 
     @strawberry.field
     @require_api_secret
@@ -1573,7 +1574,7 @@ class Query:
             # Filter advertisements: only active and not flagged
             advertisements = user.advertisements.filter(
                 advertisement_status="active"
-            ).prefetch_related('flags')
+            ).prefetch_related('flags', 'channel_assignments__advertisement_channel')
 
             if search:
                 query = Q()
@@ -1610,6 +1611,7 @@ class Query:
                     zip_code=business.zip_code,
                     latitude=business.latitude,
                     longitude=business.longitude,
+                    timezoneId=business.timezone_id,
                 ),
                 contact=ContactInfoType(
                     phone=business.phone,
@@ -1641,8 +1643,12 @@ class Query:
                         advertisement_status=ad.advertisement_status,
                         is_flagged=ad.is_flagged,
                         is_ever_flagged=ad.is_ever_flagged,
-                        is_reported=ad.is_reported
-
+                        is_reported=ad.is_reported,
+                        # channels this ad runs in (de-duplicated, in a stable order)
+                        channel_names=sorted({
+                            a.advertisement_channel.channel_name
+                            for a in ad.channel_assignments.all()
+                        }),
                     )
                     for ad in advertisements
                 ],
@@ -2547,6 +2553,7 @@ class Query:
                     zip_code=business.zip_code,
                     latitude=business.latitude,
                     longitude=business.longitude,
+                    timezoneId=business.timezone_id,
                 ),
                 contact=ContactInfoType(
                     phone=business.phone,

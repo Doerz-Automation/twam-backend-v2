@@ -865,6 +865,8 @@ class AdvertisementReturnType:
     total_revenue: Optional[float] = 0.0
     actual_cost: Optional[float] = 0.0
     has_been_reused: bool = False
+    # names of the Ad Channels this ad runs in (filled on the business profile)
+    channel_names: List[str] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -896,6 +898,7 @@ class ChannelAdvertisementReturnType:
     flag: Optional[AdvertisementFlagType] = None
     is_reported: bool
     has_been_reused: bool = False
+    channel_names: List[str] = strawberry.field(default_factory=list)
 
 
 @strawberry.type

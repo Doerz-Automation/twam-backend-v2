@@ -226,3 +226,8 @@ DISABLE_SETTINGS_OTP = env.bool('DISABLE_SETTINGS_OTP', default=False)
 # End channels/ads that are past their end date on the first API request after a
 # quiet minute, in addition to the scheduler. Turn off only to debug.
 EXPIRE_ON_REQUEST = env.bool('EXPIRE_ON_REQUEST', default=True)
+
+
+# Base URL of the public web app. Shared links (offers, businesses, channels) are
+# built on it, so they open TWAM's web pages and never the API.
+PUBLIC_WEB_URL = env('PUBLIC_WEB_URL', default='https://dev.dlgd8og3y7qah.amplifyapp.com')
