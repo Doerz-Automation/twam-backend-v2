@@ -1108,36 +1108,14 @@ class AdvertisementChannelReturnType:
 
     @strawberry.field
     def advertisements(self) -> List[ChannelAdvertisementReturnType]:
-        return [
-            assignment.advertisement
-            for assignment in self.advertisement_assignments.filter(
-                advertisement__advertisement_status='active'
-            )
-            if assignment.advertisement 
-            and not assignment.advertisement.is_flagged
-            and assignment.advertisement.user
-            and assignment.advertisement.user.is_active
-            and assignment.advertisement.user.business_profile
-            and not assignment.advertisement.user.business_profile.is_suspended
-            and not assignment.advertisement.user.business_profile.is_deactivated
-        ]
+        from api.channel_offers import shown_channel_ads
+        return shown_channel_ads(self)
 
     @strawberry.field
     def business_profiles(self) -> List[BusinessUserProfileType]:
-        # Collect unique business profiles from active and unflagged advertisements
-        business_set = {
-            assignment.advertisement.user.business_profile
-            for assignment in self.advertisement_assignments.filter(
-                advertisement__advertisement_status='active'
-            )
-            if (assignment.advertisement 
-                and not assignment.advertisement.is_flagged
-                and assignment.advertisement.user
-                and assignment.advertisement.user.is_active
-                and assignment.advertisement.user.business_profile
-                and not assignment.advertisement.user.business_profile.is_suspended
-                and not assignment.advertisement.user.business_profile.is_deactivated)
-        }
+        # the businesses behind the offers counted above
+        from api.channel_offers import shown_channel_ads
+        business_set = {ad.user.business_profile for ad in shown_channel_ads(self)}
 
         return [
             BusinessUserProfileType(

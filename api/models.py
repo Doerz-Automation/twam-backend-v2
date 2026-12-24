@@ -746,6 +746,9 @@ class Listings(models.Model):
         choices=STATUS_CHOICES,
         default="action not taken"
     )
+    # When the business last changed the name, description or photos; used to
+    # allow only one edit per 24 hours.
+    last_edited_at = models.DateTimeField(null=True, blank=True)
     # Traceability for reused free daily ads
     reused_from = models.ForeignKey(
         'self',
