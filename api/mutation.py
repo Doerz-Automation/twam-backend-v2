@@ -58,6 +58,8 @@ User = get_user_model()
 
 
 MAX_LISTING_IMAGES = 2
+# A business may change its free daily ad once per this long
+LISTING_EDIT_COOLDOWN = timedelta(hours=24)
 MAX_AD_IMAGES = 3
 MAX_EXTRA_COVER_IMAGES = 4  # Main Photo + 4 more = 5 cover photos
 
@@ -1739,6 +1741,29 @@ class Mutation:
         try:
 
             listing = Listings.objects.get(id=input.id, user=user)
+
+            # One content edit per 24 hours, so businesses can't keep changing
+            # the free daily ad. A flagged/reported ad can always be edited, so
+            # the business can fix it and get it back live. Saving the form
+            # with nothing changed doesn't count as an edit.
+            content_changed = any(
+                value is not None and value != getattr(listing, field)
+                for field, value in (
+                    ("listing_name", input.listing_name),
+                    ("listing_description", input.listing_description),
+                    ("listing_image", input.listing_image),
+                )
+            )
+            needs_fix = listing.is_reported or hasattr(listing, "flag")
+            if content_changed and not needs_fix and listing.last_edited_at:
+                next_edit_at = listing.last_edited_at + LISTING_EDIT_COOLDOWN
+                if now() < next_edit_at:
+                    hours_left = max(
+                        1, int((next_edit_at - now()).total_seconds() // 3600) + 1)
+                    raise GraphQLError(
+                        "You can edit your free daily ad once a day. "
+                        f"Please try again in about {hours_left} hour(s).")
+
             updatable_fields = [
                 "listing_name",
                 "listing_description",
@@ -1750,6 +1775,8 @@ class Mutation:
                 value = getattr(input, field, None)
                 if value is not None:
                     setattr(listing, field, value)
+            if content_changed:
+                listing.last_edited_at = now()
             listing.admin_actions = "resolved"
             listing.is_reported = False
             listing.save(update_fields=["admin_actions",
@@ -1765,6 +1792,8 @@ class Mutation:
         except Listings.DoesNotExist:
             raise GraphQLError(
                 "Listing not found or you don't have permission")
+        except GraphQLError:
+            raise
         except Exception as e:
             raise GraphQLError(f"Error updating Listing: {str(e)}")
 

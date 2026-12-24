@@ -63,9 +63,11 @@ def _active_listings_for(business):
 
 def _with_active_offer_count(businesses):
     """Annotate businesses with `active_offer_count`: active offers (ads) that
-    have no unresolved flag. Shown on the business card."""
+    have started and have no unresolved flag. Shown on the business card."""
+    from api.channel_offers import started_offer_q
     active_ad_q = (
         Q(user__advertisements__advertisement_status="active")
+        & started_offer_q("user__advertisements__")
         & ~Q(user__advertisements__flags__resolved=False)
     )
     return businesses.annotate(
@@ -1453,45 +1455,41 @@ class Query(PublicShareQuery):
         # Channels have no fixed location (province-wide or country-wide only).
         # Visibility is determined by whether any business with an active ad in the
         # channel is within the user's radius.
-        active_ad_q = (
-            Q(advertisement_assignments__advertisement__advertisement_status="active")
-            & ~Q(advertisement_assignments__advertisement__flags__resolved=False)
-            & Q(advertisement_assignments__advertisement__user__business_profile__is_suspended=False)
-            & Q(advertisement_assignments__advertisement__user__business_profile__is_deactivated=False)
-            & Q(advertisement_assignments__advertisement__user__is_active=True)
-        )
+        from api.channel_offers import visible_channel_ads, ad_within_radius
 
         channels = AdvertisementChannel.objects.filter(status="active").prefetch_related(
             "advertisement_assignments__advertisement__user__business_profile",
+            "advertisement_assignments__advertisement__flags",
             "business_categories"
-        ).annotate(ad_count=Count("advertisement_assignments", filter=active_ad_q))
+        )
 
         # Apply category filtering
         if category_ids:
             channels = channels.filter(
                 business_categories__id__in=category_ids).distinct()
 
-        # Include a channel if at least one of its active-ad businesses is within the radius
+        # A channel is listed if at least one of its visible offers comes from a
+        # business (with a map position) inside the radius. Its offer count is
+        # the visible offers inside the radius: the same offers the Channel
+        # Detail screen shows at that distance, so both screens agree.
         nearby_channels = []
         for channel in channels:
-            for assignment in channel.advertisement_assignments.all():
-                ad = assignment.advertisement
-                if ad.advertisement_status != "active":
-                    continue
-                bp = getattr(ad.user, "business_profile", None)
-                if bp is None or bp.latitude is None or bp.longitude is None:
-                    continue
-                if bp.is_suspended or bp.is_deactivated or not ad.user.is_active:
-                    continue
-                if geodesic((latitude, longitude), (bp.latitude, bp.longitude)).km <= radius_in_km:
-                    nearby_channels.append(channel)
-                    break  # one qualifying business is enough
+            ads = [ad for ad in visible_channel_ads(channel)
+                   if ad_within_radius(ad, latitude, longitude, radius_in_km)]
+            located = any(
+                ad.user.business_profile.latitude is not None
+                and ad.user.business_profile.longitude is not None
+                for ad in ads
+            )
+            if located:
+                channel._ads_in_radius = ads
+                nearby_channels.append(channel)
 
         # Sort based on user input
         if sort_by == "alphabetical":
             nearby_channels.sort(key=lambda x: x.channel_name.lower())
         elif sort_by == "ad_count":
-            nearby_channels.sort(key=lambda x: x.ad_count, reverse=True)
+            nearby_channels.sort(key=lambda x: len(x._ads_in_radius), reverse=True)
         else:  # default is "newest"
             nearby_channels.sort(key=lambda x: x.created_at, reverse=True)
 
@@ -1582,7 +1580,10 @@ class Query(PublicShareQuery):
                     query |= Q(advertisment_name__icontains=term)
                 advertisements = advertisements.filter(query)
 
-            advertisements = [ad for ad in advertisements if not ad.is_flagged]
+            # same rule as every other offer list in the app (api/channel_offers.py):
+            # a suspended / deactivated business or inactive account shows none
+            from api.channel_offers import is_visible_offer
+            advertisements = [ad for ad in advertisements if is_visible_offer(ad)]
 
             # Fetch listings
             listings = user.listings.all()
@@ -1687,18 +1688,14 @@ class Query(PublicShareQuery):
     ) -> Optional[ChannelDetailsType]:
         assert_business_may_browse_channels(info.context.request.user)
         try:
-            channel = AdvertisementChannel.objects.get(id=channel_id)
-            assignments = channel.advertisement_assignments.filter(
-                advertisement__advertisement_status='active'
-            ).prefetch_related(
-                "advertisement__user__business_profile__business_hours",
-                "advertisement__flags"
-            )
+            from api.channel_offers import visible_channel_ads
+            channel = AdvertisementChannel.objects.prefetch_related(
+                "advertisement_assignments__advertisement__user__business_profile__business_hours",
+                "advertisement_assignments__advertisement__flags",
+            ).get(id=channel_id)
 
-            advertisements = [
-                a.advertisement for a in assignments
-                if not a.advertisement.is_flagged
-            ]
+            # same offers the All Channels list counts (api/channel_offers.py)
+            advertisements = visible_channel_ads(channel)
             categories = list(
                 channel.business_categories.values_list("name", flat=True))
             if view_by == "advertisement":
@@ -1917,7 +1914,9 @@ class Query(PublicShareQuery):
             EARTH_RADIUS = 6371.0
 
             # Base query: only active, non-suspended, and not currently flagged ads
+            from api.channel_offers import started_offer_q
             ads = Advertisement.objects.filter(
+                started_offer_q(),  # not offers scheduled for a later date
                 advertisement_status="active",
                 user__business_profile__is_suspended=False,
                 user__business_profile__is_deactivated=False,
@@ -2136,7 +2135,9 @@ class Query(PublicShareQuery):
             client_profile: ClientProfile = user.client_profile
 
             # Get all liked advertisements that are active and not flagged
+            from api.channel_offers import started_offer_q
             liked_ads_qs = LikedAdvertisement.objects.filter(
+                started_offer_q("advertisement__"),  # not scheduled for later
                 client_profile=client_profile,
                 advertisement__advertisement_status="active",
                 advertisement__user__business_profile__is_suspended=False,
